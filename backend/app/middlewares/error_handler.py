@@ -33,7 +33,7 @@ def register_error_handlers(app: FastAPI) -> None:
                 "message": item["msg"],
                 "type": item["type"],
             }
-            for item in error.errors(include_url=False)
+            for item in error.errors()
         ]
         return JSONResponse(
             status_code=400,
