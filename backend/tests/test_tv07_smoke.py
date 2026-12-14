@@ -101,6 +101,7 @@ class TestConfigAndCors(unittest.TestCase):
                     _env_file=None,
                     app_env="production",
                     database_url="postgresql://user:pass@localhost:5432/db",
+                    jwt_secret_key="test-jwt-secret-key-at-least-32-chars",
                     otp_delivery="smtp",
                     smtp_host="smtp.example.com",
                     smtp_from="no-reply@example.com",
@@ -112,6 +113,7 @@ class TestConfigAndCors(unittest.TestCase):
             _env_file=None,
             app_env="development",
             database_url="postgresql://user:pass@localhost:5432/db",
+            jwt_secret_key="test-jwt-secret-key-at-least-32-chars",
             cors_origin="http://localhost:5173,*",
         )
         origins = mixed_settings.get_cors_origins()
