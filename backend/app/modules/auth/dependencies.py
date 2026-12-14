@@ -38,6 +38,7 @@ def get_current_user(
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub"]},
         )
     except jwt.ExpiredSignatureError as error:
         raise AppError(

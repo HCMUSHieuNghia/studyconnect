@@ -406,6 +406,13 @@ def test_login_rejects_pending_and_locked_accounts(
     reg_res = client.post("/api/auth/register", json=_register_payload(pending_email))
     assert reg_res.status_code == 201
 
+    pending_wrong_pw = client.post(
+        "/api/auth/login",
+        json={"email": pending_email, "password": "WrongPassword!"},
+    )
+    assert pending_wrong_pw.status_code == 401
+    assert pending_wrong_pw.json()["errorCode"] == "INVALID_CREDENTIALS"
+
     pending_login = client.post(
         "/api/auth/login",
         json={"email": pending_email, "password": "Password123!"},
@@ -420,6 +427,13 @@ def test_login_rejects_pending_and_locked_accounts(
                 "UPDATE users SET status = %s WHERE email = %s",
                 (locked_status, active_email),
             )
+        locked_wrong_pw = client.post(
+            "/api/auth/login",
+            json={"email": active_email, "password": "WrongPassword!"},
+        )
+        assert locked_wrong_pw.status_code == 401
+        assert locked_wrong_pw.json()["errorCode"] == "INVALID_CREDENTIALS"
+
         locked_login = client.post(
             "/api/auth/login",
             json={"email": active_email, "password": "Password123!"},
@@ -471,6 +485,34 @@ def test_me_rejects_missing_invalid_expired_token_and_locked_user(
     assert expired_res.status_code == 401
     assert expired_res.json()["errorCode"] == "TOKEN_EXPIRED"
 
+    missing_exp_token = jwt.encode(
+        {"sub": user_id, "email": email, "role": "Student"},
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    missing_exp_res = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {missing_exp_token}"},
+    )
+    assert missing_exp_res.status_code == 401
+    assert missing_exp_res.json()["errorCode"] == "INVALID_TOKEN"
+
+    missing_sub_token = jwt.encode(
+        {
+            "email": email,
+            "role": "Student",
+            "exp": int((datetime.now(timezone.utc) + timedelta(minutes=5)).timestamp()),
+        },
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    missing_sub_res = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {missing_sub_token}"},
+    )
+    assert missing_sub_res.status_code == 401
+    assert missing_sub_res.json()["errorCode"] == "INVALID_TOKEN"
+
     with _get_pool(client.app).connection() as conn:
         conn.execute(
             "UPDATE users SET status = 'Disabled' WHERE user_id = %s",
@@ -483,3 +525,29 @@ def test_me_rejects_missing_invalid_expired_token_and_locked_user(
     )
     assert disabled_me_res.status_code == 403
     assert disabled_me_res.json()["errorCode"] == "ACCOUNT_LOCKED"
+
+
+def test_login_unknown_email_runs_dummy_bcrypt_timing_guard(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[Timing Attack] Email không tồn tại vẫn chạy bcrypt với DUMMY_PASSWORD_HASH trước khi trả 401."""
+    from app.modules.auth import service as auth_service
+
+    verify_calls: list[tuple[str, str]] = []
+    original_verify = auth_service._verify_secret
+
+    def spy_verify(value: str, hashed_value: str) -> bool:
+        verify_calls.append((value, hashed_value))
+        return original_verify(value, hashed_value)
+
+    monkeypatch.setattr(auth_service, "_verify_secret", spy_verify)
+
+    res = client.post(
+        "/api/auth/login",
+        json={"email": _make_school_email(), "password": "SomePassword123!"},
+    )
+    assert res.status_code == 401
+    assert res.json()["errorCode"] == "INVALID_CREDENTIALS"
+    assert len(verify_calls) == 1
+    assert verify_calls[0][1] == auth_service.DUMMY_PASSWORD_HASH

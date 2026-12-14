@@ -1,6 +1,27 @@
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
 
+from app.config.env import Settings
 from app.main import fastapi_app
+
+
+def test_settings_requires_jwt_secret_key() -> None:
+    """Bắt buộc phải cấu hình JWT_SECRET_KEY hợp lệ ở mọi môi trường."""
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            app_env="development",
+            database_url="postgresql://user:pass@localhost:5432/db",
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            app_env="development",
+            database_url="postgresql://user:pass@localhost:5432/db",
+            jwt_secret_key="replace-with-64-char-hex-secret-from-openssl-rand-hex-32",
+        )
 
 
 def test_health_endpoint() -> None:

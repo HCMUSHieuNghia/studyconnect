@@ -30,12 +30,9 @@ class Settings(BaseSettings):
     smtp_from: str | None = None
 
     # Cấu hình JWT (FR-AUTH-04)
-    jwt_secret_key: str = Field(
-        default="dev-only-insecure-jwt-secret-change-in-env-32chars",
-        min_length=32,
-    )
+    jwt_secret_key: str = Field(min_length=32)
     jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
-    jwt_expire_minutes: int = Field(default=1440, ge=1, le=43200)
+    jwt_expire_minutes: int = Field(default=60, ge=1, le=43200)
 
     # Cấu hình TV-07: CORS và Cloudinary
     cors_origin: str = "http://localhost:5173,http://127.0.0.1:5173"
@@ -62,12 +59,11 @@ class Settings(BaseSettings):
         if self.app_env == "production" and "*" in cors_items:
             raise ValueError("CORS_ORIGIN containing '*' is not allowed in production")
 
-        if self.app_env == "production" and (
-            not self.jwt_secret_key
-            or self.jwt_secret_key.startswith("dev-only-")
-            or self.jwt_secret_key.startswith("replace-with-")
-        ):
-            raise ValueError("JWT_SECRET_KEY must be configured with a strong secret in production")
+        cleaned_secret = self.jwt_secret_key.strip()
+        if len(cleaned_secret) < 32 or cleaned_secret.startswith("replace-with-"):
+            raise ValueError(
+                "JWT_SECRET_KEY must be at least 32 non-whitespace characters and not a placeholder"
+            )
 
         return self
 

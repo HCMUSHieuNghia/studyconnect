@@ -17,6 +17,12 @@ from app.modules.auth.schemas import LoginRequest, RegisterRequest, VerifyEmailR
 
 logger = logging.getLogger(__name__)
 
+# Hash giả cố định để cân bằng thời gian bcrypt khi email không tồn tại (chống timing attack)
+DUMMY_PASSWORD_HASH = bcrypt.hashpw(
+    b"dummy-password-for-timing",
+    bcrypt.gensalt(rounds=settings.bcrypt_rounds),
+).decode("utf-8")
+
 
 def _hash_secret(value: str) -> str:
     hashed_value = bcrypt.hashpw(
@@ -488,13 +494,16 @@ def login_user(pool: ConnectionPool, payload: LoginRequest) -> dict[str, Any]:
         ).fetchone()
 
         if user_row is None:
+            _verify_secret(payload.password, DUMMY_PASSWORD_HASH)
             raise AppError(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.")
 
         user_id_raw, user_email, password_hash, full_name, status = user_row
-        _ensure_user_is_active(status)
 
+        # Kiểm tra mật khẩu trước khi kiểm tra trạng thái tài khoản để tránh dò trạng thái email (User Enumeration)
         if not _verify_secret(payload.password, password_hash):
             raise AppError(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.")
+
+        _ensure_user_is_active(status)
 
         role, faculty_id = _fetch_user_role_and_faculty(connection, user_id_raw)
 
