@@ -10,6 +10,7 @@ import {
   ApiError,
   DepartmentOption,
   fetchMyProfile,
+  getAllowedEmailDomains,
   MyProfileData,
   PrivacySettings,
   updateMyPrivacy,
@@ -101,6 +102,8 @@ export default function MyProfilePage() {
   const [privacy, setPrivacy] = useState<PrivacySettings>(DEFAULT_PRIVACY);
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
 
+  const allowedEmailDomains = getAllowedEmailDomains();
+
   const loadControllerRef = useRef<AbortController | null>(null);
   const actionControllerRef = useRef<AbortController | null>(null);
 
@@ -170,7 +173,7 @@ export default function MyProfilePage() {
     setFeedback(null);
   };
 
-  // FR-PROFILE-02: Kiểm tra hợp lệ, gửi PUT /api/users/me và báo lỗi rõ nếu thất bại.
+  // FR-PROFILE-02: Gọi updateMyProfile và báo lỗi rõ nếu thất bại (không báo thành công giả).
   const handleSaveProfile = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setFeedback(null);
@@ -242,7 +245,7 @@ export default function MyProfilePage() {
     }
   };
 
-  // FR-PROFILE-04: Đổi công tắc quyền riêng tư và rollback khi PATCH lỗi (không báo thành công giả).
+  // FR-PROFILE-04: Đổi công tắc quyền riêng tư, rollback và báo lỗi nếu PATCH thất bại.
   const handleTogglePrivacy = async (key: keyof PrivacySettings) => {
     const previousPrivacy = privacy;
     const nextPrivacy: PrivacySettings = {
@@ -438,6 +441,9 @@ export default function MyProfilePage() {
             className="block text-sm mb-1 text-[var(--text-secondary)] dark:text-[var(--text-secondary-dark)]"
           >
             Email trường
+            {allowedEmailDomains.length > 0
+              ? ` (${allowedEmailDomains.join(", ")})`
+              : ""}
           </label>
           <input
             id="email"
