@@ -1,11 +1,12 @@
-from typing import Annotated, Literal
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Query, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg_pool import ConnectionPool
 
 from app.config.db import get_db_pool
-from app.exceptions import AppError
+from app.modules.auth.dependencies import get_current_user
 from app.modules.study_groups import service
 from app.modules.study_groups.schemas import (
     CreateStudyGroupRequest,
@@ -14,23 +15,24 @@ from app.modules.study_groups.schemas import (
 
 router = APIRouter(tags=["Study Groups"])
 
+_optional_bearer = HTTPBearer(auto_error=False)
 
-# TODO(NFR-SEC-02): Header X-User-Id chưa được ký số nên người gọi có thể giả mạo.
-# Thay thế bằng dependency xác thực JWT ngay khi ghép nhánh Auth/RBAC (TV-03 & TV-09).
+
 def get_current_user_id(
-    x_user_id: Annotated[UUID | None, Header(alias="X-User-Id")] = None,
+    current_user: dict = Depends(get_current_user),
 ) -> UUID:
-    """Dependency tạm dùng header X-User-Id trong lúc chờ TV-03 hoàn thiện JWT Login."""
-    if x_user_id is None:
-        raise AppError(401, "UNAUTHORIZED", "Thiếu thông tin người dùng (header X-User-Id).")
-    return x_user_id
+    """Bắt buộc đăng nhập: lấy user_id từ JWT đã được xác thực (NFR-SEC-02)."""
+    return UUID(current_user["id"])
 
 
-# TODO(NFR-SEC-02): Thay bằng JWT tùy chọn (không bắt buộc đăng nhập) cùng lúc với hàm trên.
 def get_optional_user_id(
-    x_user_id: Annotated[UUID | None, Header(alias="X-User-Id")] = None,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
+    pool: ConnectionPool = Depends(get_db_pool),
 ) -> UUID | None:
-    return x_user_id
+    """Không bắt buộc đăng nhập: không có token thì trả None, có token thì phải hợp lệ."""
+    if credentials is None:
+        return None
+    return UUID(get_current_user(credentials, pool)["id"])
 
 
 @router.get("/departments", status_code=status.HTTP_200_OK)
