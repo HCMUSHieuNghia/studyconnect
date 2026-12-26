@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
 
 from app.modules.documents import download_service
-from app.modules.documents.controller import Ctx, get_ctx
+from app.modules.documents.controller import Ctx, ascii_fallback, get_ctx
 
 router = APIRouter(tags=["Group Documents - Download Requests"])
 
@@ -65,11 +65,6 @@ def decide_download_request(
     return {"success": True, "message": "Đã cập nhật yêu cầu tải.", "data": data}
 
 
-def _ascii_fallback(file_name: str) -> str:
-    cleaned = "".join(c if c.isascii() and c not in '"\\;\r\n' else "_" for c in file_name)
-    return cleaned or "file"
-
-
 @router.get("/{group_id}/files/{file_id}/download", status_code=status.HTTP_200_OK)
 def download_file(group_id: UUID, file_id: UUID, ctx: Ctx = Depends(get_ctx)) -> Response:
     content, mime_type, file_name = download_service.get_original_file(
@@ -80,7 +75,7 @@ def download_file(group_id: UUID, file_id: UUID, ctx: Ctx = Depends(get_ctx)) ->
         media_type=mime_type,
         headers={
             "Content-Disposition": (
-                f'attachment; filename="{_ascii_fallback(file_name)}"; '
+                f'attachment; filename="{ascii_fallback(file_name)}"; '
                 f"filename*=UTF-8''{quote(file_name)}"
             ),
             "Cache-Control": "private, no-store",

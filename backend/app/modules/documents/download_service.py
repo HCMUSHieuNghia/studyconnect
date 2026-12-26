@@ -11,6 +11,52 @@ from app.modules.documents import repository, storage
 from app.modules.documents.service import ensure_can_access
 
 
+def _validate_new_request(
+    connection: Any, file: dict[str, Any] | None, user_id: str, file_id: str
+) -> dict[str, Any]:
+    """Các điều kiện để được xin tải: file còn tồn tại, không phải chủ file, chưa có yêu cầu mở."""
+    if file is None:
+        raise AppError(404, "FILE_NOT_FOUND", "Không tìm thấy tài liệu.")
+    if file["ownerId"] == user_id:
+        raise AppError(
+            409,
+            "ALREADY_FILE_OWNER",
+            "Bạn là chủ tài liệu nên có thể tải trực tiếp, không cần gửi yêu cầu.",
+        )
+    if dl_repo.has_open_request(connection, file_id, user_id):
+        raise AppError(
+            409,
+            "DOWNLOAD_REQUEST_ALREADY_EXISTS",
+            "Bạn đã có yêu cầu tải đang chờ duyệt hoặc đã được duyệt cho tài liệu này.",
+        )
+    return file
+
+
+def _notify_and_audit(
+    connection: Any,
+    *,
+    notify_user_id: str,
+    title: str,
+    body: str,
+    group_id: str,
+    actor_id: str,
+    action: str,
+    file_id: str,
+    audit_metadata: dict[str, Any],
+) -> None:
+    """Gửi thông báo + ghi audit log dùng chung cho tạo yêu cầu và quyết định yêu cầu."""
+    dl_repo.insert_notification(
+        connection, notify_user_id, title, body, f"/rooms/{group_id}?tab=documents"
+    )
+    repository.create_audit_log(
+        connection,
+        actor_id,
+        action,
+        file_id,
+        json.dumps({"groupId": group_id, **audit_metadata}),
+    )
+
+
 def create_download_request(
     pool: ConnectionPool,
     group_id: str,
@@ -22,47 +68,28 @@ def create_download_request(
     with pool.connection() as connection:
         with connection.transaction():
             ensure_can_access(connection, group_id, user_id)
-            file = dl_repo.get_active_file_for_update(connection, group_id, file_id)
-            if file is None:
-                raise AppError(404, "FILE_NOT_FOUND", "Không tìm thấy tài liệu.")
-            if file["ownerId"] == user_id:
-                raise AppError(
-                    409,
-                    "ALREADY_FILE_OWNER",
-                    "Bạn là chủ tài liệu nên có thể tải trực tiếp, không cần gửi yêu cầu.",
-                )
-            if dl_repo.has_open_request(connection, file_id, user_id):
-                raise AppError(
-                    409,
-                    "DOWNLOAD_REQUEST_ALREADY_EXISTS",
-                    "Bạn đã có yêu cầu tải đang chờ duyệt hoặc đã được duyệt cho tài liệu này.",
-                )
-
+            file = _validate_new_request(
+                connection,
+                dl_repo.get_active_file_for_update(connection, group_id, file_id),
+                user_id,
+                file_id,
+            )
             created = dl_repo.insert_request(connection, file_id, user_id)
             requester = dl_repo.get_user_basic(connection, user_id)
-
             body = f"{requester['fullName']} xin tải tệp gốc “{file['fileName']}”."
-            if reason:
-                body += f" Lý do: {reason}"
-            dl_repo.insert_notification(
+            _notify_and_audit(
                 connection,
-                file["ownerId"],
-                "Yêu cầu tải tài liệu",
-                body,
-                f"/rooms/{group_id}?tab=documents",
-            )
-            repository.create_audit_log(
-                connection,
-                user_id,
-                "FILE_DOWNLOAD_REQUESTED",
-                file_id,
-                json.dumps(
-                    {
-                        "groupId": group_id,
-                        "downloadReqId": created["downloadReqId"],
-                        "reason": reason or None,
-                    }
-                ),
+                notify_user_id=file["ownerId"],
+                title="Yêu cầu tải tài liệu",
+                body=body + (f" Lý do: {reason}" if reason else ""),
+                group_id=group_id,
+                actor_id=user_id,
+                action="FILE_DOWNLOAD_REQUESTED",
+                file_id=file_id,
+                audit_metadata={
+                    "downloadReqId": created["downloadReqId"],
+                    "reason": reason or None,
+                },
             )
             return {
                 **created,
@@ -99,6 +126,27 @@ _NOTIFY = {
 }
 
 
+def _check_can_decide(
+    req: dict[str, Any] | None, user_id: str, new_status: str
+) -> dict[str, Any]:
+    """Yêu cầu phải tồn tại, người quyết định là chủ file, và chuyển trạng thái hợp lệ."""
+    if req is None:
+        raise AppError(404, "DOWNLOAD_REQUEST_NOT_FOUND", "Không tìm thấy yêu cầu tải.")
+    if req["ownerId"] != user_id:
+        raise AppError(
+            403,
+            "FORBIDDEN_DECIDE_DOWNLOAD",
+            "Chỉ chủ tài liệu mới có quyền duyệt yêu cầu tải.",
+        )
+    if req["status"] not in _ALLOWED_TRANSITIONS[new_status]:
+        raise AppError(
+            409,
+            "INVALID_STATUS_TRANSITION",
+            f"Không thể chuyển yêu cầu từ {req['status']} sang {new_status}.",
+        )
+    return req
+
+
 def decide_download_request(
     pool: ConnectionPool,
     group_id: str,
@@ -116,45 +164,29 @@ def decide_download_request(
     with pool.connection() as connection:
         with connection.transaction():
             ensure_can_access(connection, group_id, user_id)
-            req = dl_repo.get_request_for_update(connection, group_id, download_req_id)
-            if req is None:
-                raise AppError(404, "DOWNLOAD_REQUEST_NOT_FOUND", "Không tìm thấy yêu cầu tải.")
-            if req["ownerId"] != user_id:
-                raise AppError(
-                    403,
-                    "FORBIDDEN_DECIDE_DOWNLOAD",
-                    "Chỉ chủ tài liệu mới có quyền duyệt yêu cầu tải.",
-                )
-            if req["status"] not in _ALLOWED_TRANSITIONS[new_status]:
-                raise AppError(
-                    409,
-                    "INVALID_STATUS_TRANSITION",
-                    f"Không thể chuyển yêu cầu từ {req['status']} sang {new_status}.",
-                )
+            req = _check_can_decide(
+                dl_repo.get_request_for_update(connection, group_id, download_req_id),
+                user_id,
+                new_status,
+            )
             updated = dl_repo.update_request_status(
                 connection, download_req_id, new_status, user_id
             )
             title, body = _NOTIFY[new_status]
-            dl_repo.insert_notification(
+            _notify_and_audit(
                 connection,
-                req["requesterId"],
-                title,
-                body.format(file=req["fileName"]),
-                f"/rooms/{group_id}?tab=documents",
-            )
-            repository.create_audit_log(
-                connection,
-                user_id,
-                f"FILE_DOWNLOAD_{new_status.upper()}",
-                req["fileId"],
-                json.dumps(
-                    {
-                        "groupId": group_id,
-                        "downloadReqId": download_req_id,
-                        "from": req["status"],
-                        "to": new_status,
-                    }
-                ),
+                notify_user_id=req["requesterId"],
+                title=title,
+                body=body.format(file=req["fileName"]),
+                group_id=group_id,
+                actor_id=user_id,
+                action=f"FILE_DOWNLOAD_{new_status.upper()}",
+                file_id=req["fileId"],
+                audit_metadata={
+                    "downloadReqId": download_req_id,
+                    "from": req["status"],
+                    "to": new_status,
+                },
             )
             return updated
 
@@ -174,6 +206,9 @@ def get_original_file(
                 "DOWNLOAD_NOT_APPROVED",
                 "Bạn chưa được chủ tài liệu duyệt cho phép tải tệp gốc.",
             )
+    content = storage.fetch_private_file(file["storageKey"], PurePath(file["fileName"]).suffix)
+    # Chỉ ghi nhận lượt tải SAU KHI lấy file thành công (lỗi storage không tạo log giả)
+    with pool.connection() as connection:
         repository.create_audit_log(
             connection,
             user_id,
@@ -181,5 +216,4 @@ def get_original_file(
             file_id,
             json.dumps({"groupId": group_id, "fileName": file["fileName"]}),
         )
-    content = storage.fetch_private_file(file["storageKey"], PurePath(file["fileName"]).suffix)
     return content, file["mimeType"], file["fileName"]

@@ -19,6 +19,7 @@ def _file_to_dict(row: Any) -> dict[str, Any]:
         "fileSizeBytes": int(row[6]),
         "createdAt": row[7].isoformat(),
         "canDelete": bool(row[8]),
+        "myDownloadStatus": str(row[9]),
     }
 
 
@@ -30,7 +31,14 @@ _SELECT_FILE = """
             AND NOT EXISTS (
                 SELECT 1 FROM file_download_requests r
                 WHERE r.file_id = f.file_id AND r.status = 'Approved'
-            )) AS can_delete
+            )) AS can_delete,
+           CASE WHEN f.owner_id = %s::uuid THEN 'Owner'
+                ELSE COALESCE((
+                    SELECT r.status::text FROM file_download_requests r
+                    WHERE r.file_id = f.file_id AND r.requester_id = %s::uuid
+                    ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 1
+                ), 'None')
+           END AS my_download_status
     FROM group_files f
     JOIN users u ON u.user_id = f.owner_id
 """
@@ -95,7 +103,7 @@ def list_files(
     rows = connection.execute(
         _SELECT_FILE
         + " WHERE f.group_id = %s::uuid AND f.is_deleted = FALSE ORDER BY f.created_at DESC",
-        (viewer_id, window_hours, group_id),
+        (viewer_id, window_hours, viewer_id, viewer_id, group_id),
     ).fetchall()
     return [_file_to_dict(r) for r in rows]
 
@@ -110,7 +118,7 @@ def get_file(
     row = connection.execute(
         _SELECT_FILE
         + " WHERE f.group_id = %s::uuid AND f.file_id = %s::uuid AND f.is_deleted = FALSE",
-        (viewer_id, window_hours, group_id, file_id),
+        (viewer_id, window_hours, viewer_id, viewer_id, group_id, file_id),
     ).fetchone()
     return _file_to_dict(row) if row else None
 

@@ -119,15 +119,44 @@ def list_requests(
 def get_request_for_update(
     connection: Connection[Any], group_id: str, download_req_id: str
 ) -> dict[str, Any] | None:
+    """Khóa group_files TRƯỚC rồi mới khóa file_download_requests.
+
+    Cùng thứ tự khóa với delete_group_file / create_download_request nên tránh được
+    cả TOCTOU (vừa xóa file vừa Approved) lẫn deadlock.
+    """
+    ref = connection.execute(
+        """
+        SELECT r.file_id
+        FROM file_download_requests r
+        JOIN group_files f ON f.file_id = r.file_id
+        WHERE r.download_req_id = %s::uuid AND f.group_id = %s::uuid
+        """,
+        (download_req_id, group_id),
+    ).fetchone()
+    if ref is None:
+        return None
+    file_id = str(ref[0])
+
+    locked_file = connection.execute(
+        """
+        SELECT 1 FROM group_files
+        WHERE file_id = %s::uuid AND group_id = %s::uuid AND is_deleted = FALSE
+        FOR UPDATE
+        """,
+        (file_id, group_id),
+    ).fetchone()
+    if locked_file is None:
+        return None  # file đã bị xóa mềm (có thể vừa xong) -> coi như không tồn tại
+
     row = connection.execute(
         """
         SELECT r.download_req_id, f.file_id, f.file_name, f.owner_id, r.requester_id, r.status::text
         FROM file_download_requests r
         JOIN group_files f ON f.file_id = r.file_id
-        WHERE r.download_req_id = %s::uuid AND f.group_id = %s::uuid AND f.is_deleted = FALSE
+        WHERE r.download_req_id = %s::uuid
         FOR UPDATE OF r
         """,
-        (download_req_id, group_id),
+        (download_req_id,),
     ).fetchone()
     if row is None:
         return None
@@ -168,6 +197,7 @@ def get_file_for_download(
                    SELECT 1 FROM file_download_requests r
                    WHERE r.file_id = f.file_id AND r.requester_id = %s::uuid
                      AND r.status = 'Approved'
+                     AND (r.expires_at IS NULL OR r.expires_at > NOW())
                )
         FROM group_files f
         WHERE f.group_id = %s::uuid AND f.file_id = %s::uuid AND f.is_deleted = FALSE

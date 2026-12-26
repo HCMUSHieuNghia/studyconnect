@@ -27,7 +27,7 @@ def get_ctx(
     return Ctx(actor=actor, pool=pool)
 
 
-def _ascii_fallback(file_name: str) -> str:
+def ascii_fallback(file_name: str) -> str:
     cleaned = "".join(c if c.isascii() and c not in '"\\;\r\n' else "_" for c in file_name)
     return cleaned or "file"
 
@@ -63,7 +63,7 @@ def preview_file(group_id: UUID, file_id: UUID, ctx: Ctx = Depends(get_ctx)) -> 
         media_type=mime_type,
         headers={
             "Content-Disposition": (
-                f'inline; filename="{_ascii_fallback(file_name)}"; '
+                f'inline; filename="{ascii_fallback(file_name)}"; '
                 f"filename*=UTF-8''{quote(file_name)}"
             ),
             "Cache-Control": "private, no-store",

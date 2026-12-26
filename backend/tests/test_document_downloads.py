@@ -198,3 +198,106 @@ def test_download_original_requires_owner_or_approval(docs_env: tuple[TestClient
     with pool.connection() as conn:
         n = conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='FILE_DOWNLOADED' AND entity_id=%s::uuid", (file_id,)).fetchone()
         assert n[0] == 2  # 1 lượt chủ file + 1 lượt được duyệt
+
+
+def test_my_download_status_in_file_list(docs_env: tuple[TestClient, SeedData]) -> None:  # noqa: F811
+    client, seed = docs_env
+    g = seed.group_active_id
+    file_id = _upload(client, g, seed.member_id).json()["data"]["fileId"]
+
+    def status_of(user: str) -> str:
+        items = client.get(f"/api/study-groups/{g}/files", headers=_auth(user)).json()["data"]
+        return next(i["myDownloadStatus"] for i in items if i["fileId"] == file_id)
+
+    assert status_of(seed.member_id) == "Owner"
+    assert status_of(seed.leader_id) == "None"
+
+    req_id = _request(client, g, file_id, seed.leader_id).json()["data"]["downloadReqId"]
+    assert status_of(seed.leader_id) == "Pending"
+    assert status_of(seed.vice_leader_id) == "None"  # người khác không bị ảnh hưởng
+
+    _decide(client, g, req_id, seed.member_id, "Approved")
+    assert status_of(seed.leader_id) == "Approved"
+    _decide(client, g, req_id, seed.member_id, "Revoked")
+    assert status_of(seed.leader_id) == "Revoked"
+
+    # Xin lại rồi bị từ chối -> lấy yêu cầu mới nhất
+    req2 = _request(client, g, file_id, seed.leader_id).json()["data"]["downloadReqId"]
+    assert status_of(seed.leader_id) == "Pending"
+    _decide(client, g, req2, seed.member_id, "Rejected")
+    assert status_of(seed.leader_id) == "Rejected"
+
+
+def test_decide_waits_for_concurrent_delete_and_gets_404(docs_env: tuple[TestClient, SeedData]) -> None:  # noqa: F811
+    import threading
+    import time
+
+    client, seed = docs_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_active_id
+    file_id = _upload(client, g, seed.member_id).json()["data"]["fileId"]
+    req_id = _request(client, g, file_id, seed.leader_id).json()["data"]["downloadReqId"]
+
+    result: list = []
+    with pool.connection() as conn:
+        with conn.transaction():
+            # Giả lập "đang xóa file": giữ khóa dòng group_files
+            conn.execute("SELECT 1 FROM group_files WHERE file_id=%s::uuid FOR UPDATE", (file_id,))
+            worker = threading.Thread(
+                target=lambda: result.append(_decide(client, g, req_id, seed.member_id, "Approved"))
+            )
+            worker.start()
+            time.sleep(0.7)
+            assert worker.is_alive()  # PATCH phải đang chờ khóa, chưa kết thúc
+            conn.execute("UPDATE group_files SET is_deleted=TRUE, deleted_at=NOW() WHERE file_id=%s::uuid", (file_id,))
+            conn.execute("UPDATE file_download_requests SET status='Expired' WHERE file_id=%s::uuid", (file_id,))
+    worker.join(10)
+    assert not worker.is_alive()
+    assert result[0].status_code == 404 and result[0].json()["errorCode"] == "DOWNLOAD_REQUEST_NOT_FOUND"
+    with pool.connection() as conn:
+        st = conn.execute("SELECT status::text FROM file_download_requests WHERE file_id=%s::uuid", (file_id,)).fetchone()
+        assert st[0] == "Expired"  # không có Approved trên file đã xóa
+
+
+def test_download_audit_only_after_success_and_expired_approval_blocked(
+    docs_env: tuple[TestClient, SeedData], monkeypatch  # noqa: F811
+) -> None:
+    from app.exceptions import AppError
+    from app.modules.documents import storage
+
+    client, seed = docs_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_active_id
+    file_id = _upload(client, g, seed.member_id).json()["data"]["fileId"]
+    url = f"/api/study-groups/{g}/files/{file_id}/download"
+
+    def audit_count() -> int:
+        with pool.connection() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE action='FILE_DOWNLOADED' AND entity_id=%s::uuid",
+                (file_id,),
+            ).fetchone()[0]
+
+    # Lỗi lấy file từ storage -> 502 và KHÔNG ghi log tải
+    def _fail(key, ext):
+        raise AppError(502, "STORAGE_FETCH_FAILED", "loi")
+
+    good = storage.fetch_private_file
+    monkeypatch.setattr(storage, "fetch_private_file", _fail)
+    assert client.get(url, headers=_auth(seed.member_id)).status_code == 502
+    assert audit_count() == 0
+    monkeypatch.setattr(storage, "fetch_private_file", good)
+    assert client.get(url, headers=_auth(seed.member_id)).status_code == 200
+    assert audit_count() == 1
+
+    # Yêu cầu Approved nhưng đã hết hạn (expires_at) -> 403
+    req_id = _request(client, g, file_id, seed.leader_id).json()["data"]["downloadReqId"]
+    _decide(client, g, req_id, seed.member_id, "Approved")
+    assert client.get(url, headers=_auth(seed.leader_id)).status_code == 200
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE file_download_requests SET expires_at = NOW() - INTERVAL '1 minute' WHERE download_req_id=%s::uuid",
+            (req_id,),
+        )
+    r = client.get(url, headers=_auth(seed.leader_id))
+    assert r.status_code == 403 and r.json()["errorCode"] == "DOWNLOAD_NOT_APPROVED"
