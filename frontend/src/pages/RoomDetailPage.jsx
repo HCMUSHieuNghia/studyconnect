@@ -23,7 +23,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import LeaveRoomModal from '../components/room/LeaveRoomModal'
 import RoomActionSidebar from '../components/room/RoomActionSidebar'
 import RoomHeaderCard from '../components/room/RoomHeaderCard'
@@ -55,14 +55,19 @@ import {
   simulateMemberLeave,
 } from '../services/roomApi'
 
+const MAX_EXPIRED_REFRESH_ATTEMPTS = 2
+const EXPIRED_REFRESH_COOLDOWN_MS = 5000
+
 export default function RoomDetailPage() {
   const { roomId } = useParams()
+  const location = useLocation()
   const navigate = useNavigate()
 
   const [detail, setDetail] = useState(null)
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState(null)
   const [busyAction, setBusyAction] = useState('')
+  const [forceWaitlistMode, setForceWaitlistMode] = useState(false)
 
   // Mã mời khi tham gia phòng Riêng tư còn chỗ hoặc đăng ký Waitlist phòng Riêng tư đã đầy
   const [joinInviteCode, setJoinInviteCode] = useState('')
@@ -78,6 +83,15 @@ export default function RoomDetailPage() {
   const [toast, setToast] = useState(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const toastTimerRef = useRef(null)
+  const copyLinkTimerRef = useRef(null)
+
+  // Khóa giới hạn tải lại khi suất giữ chỗ 24h vừa hết hạn (tránh spam API mỗi giây do lệch đồng hồ)
+  const expiredRefreshKeyRef = useRef('')
+  const expiredRefreshStateRef = useRef({
+    attempts: 0,
+    lastTriggeredAt: 0,
+    inFlight: false,
+  })
 
   // Đồng hồ thời gian thực phục vụ đếm ngược 24:00:00 (OPEN-02)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -96,6 +110,9 @@ export default function RoomDetailPage() {
     return () => {
       if (toastTimerRef.current) {
         window.clearTimeout(toastTimerRef.current)
+      }
+      if (copyLinkTimerRef.current) {
+        window.clearTimeout(copyLinkTimerRef.current)
       }
     }
   }, [])
@@ -147,6 +164,7 @@ export default function RoomDetailPage() {
     async ({ silent = false } = {}) => {
       if (!silent) {
         setIsLoading(true)
+        setForceWaitlistMode(false)
       }
       setLoadError(null)
       try {
@@ -178,6 +196,7 @@ export default function RoomDetailPage() {
       setActionError('')
       setJoinInviteError('')
       setWaitlistInviteError('')
+      setForceWaitlistMode(false)
       try {
         const response = await getRoomById(roomId)
         if (isCancelled) return
@@ -211,34 +230,85 @@ export default function RoomDetailPage() {
     return entries.some((entry) => entry.status === WAITLIST_STATUS.HOLDING)
   }, [detail])
 
+  const expirySignature = useMemo(() => {
+    const expiries = []
+    if (
+      detail?.waitlistInfo?.isUserHoldingSlot &&
+      detail?.waitlistInfo?.holdExpiresAt
+    ) {
+      expiries.push(String(detail.waitlistInfo.holdExpiresAt))
+    }
+    const entries = detail?.waitlistInfo?.entries || []
+    entries.forEach((entry) => {
+      if (entry.status === WAITLIST_STATUS.HOLDING && entry.holdExpiresAt) {
+        expiries.push(String(entry.holdExpiresAt))
+      }
+    })
+    return Array.from(new Set(expiries)).sort().join('|')
+  }, [detail])
+
+  useEffect(() => {
+    expiredRefreshKeyRef.current = ''
+    expiredRefreshStateRef.current = {
+      attempts: 0,
+      lastTriggeredAt: 0,
+      inFlight: false,
+    }
+  }, [roomId, expirySignature])
+
   useEffect(() => {
     if (!hasAnyHoldingSlot) return undefined
+
+    const expiryList = expirySignature
+      ? expirySignature.split('|').filter(Boolean)
+      : []
 
     const intervalId = window.setInterval(() => {
       const current = Date.now()
       setNowMs(current)
 
-      const userOfferExpiry = detail?.waitlistInfo?.holdExpiresAt
-      const isUserOfferExpired =
-        detail?.waitlistInfo?.isUserHoldingSlot &&
-        userOfferExpiry &&
-        new Date(userOfferExpiry).getTime() <= current
+      if (expiryList.length === 0) return
 
-      const entries = detail?.waitlistInfo?.entries || []
-      const hasExpiredEntry = entries.some(
-        (entry) =>
-          entry.status === WAITLIST_STATUS.HOLDING &&
-          entry.holdExpiresAt &&
-          new Date(entry.holdExpiresAt).getTime() <= current,
-      )
+      const expiredValues = expiryList.filter((iso) => {
+        const ts = new Date(iso).getTime()
+        return !Number.isNaN(ts) && ts <= current
+      })
 
-      if (isUserOfferExpired || hasExpiredEntry) {
-        loadRoomDetail({ silent: true })
+      if (expiredValues.length === 0) return
+
+      const expiredKey = `${roomId}::${expiredValues.join('|')}`
+      if (expiredRefreshKeyRef.current !== expiredKey) {
+        expiredRefreshKeyRef.current = expiredKey
+        expiredRefreshStateRef.current = {
+          attempts: 0,
+          lastTriggeredAt: 0,
+          inFlight: false,
+        }
       }
+
+      const refreshState = expiredRefreshStateRef.current
+      if (refreshState.inFlight) return
+      if (refreshState.attempts >= MAX_EXPIRED_REFRESH_ATTEMPTS) return
+      if (
+        refreshState.lastTriggeredAt > 0 &&
+        current - refreshState.lastTriggeredAt < EXPIRED_REFRESH_COOLDOWN_MS
+      ) {
+        return
+      }
+
+      refreshState.attempts += 1
+      refreshState.lastTriggeredAt = current
+      refreshState.inFlight = true
+
+      Promise.resolve(loadRoomDetail({ silent: true })).finally(() => {
+        if (expiredRefreshKeyRef.current === expiredKey) {
+          expiredRefreshStateRef.current.inFlight = false
+        }
+      })
     }, 1000)
 
     return () => window.clearInterval(intervalId)
-  }, [hasAnyHoldingSlot, detail, loadRoomDetail])
+  }, [hasAnyHoldingSlot, roomId, expirySignature, loadRoomDetail])
 
   const directRoomUrl = useMemo(() => {
     if (typeof window === 'undefined') return `/rooms/${roomId}`
@@ -250,7 +320,13 @@ export default function RoomDetailPage() {
       await copyTextToClipboard(directRoomUrl)
       setCopiedLink(true)
       showToast('success', 'Đã sao chép link trực tiếp phòng học vào bộ nhớ tạm.')
-      window.setTimeout(() => setCopiedLink(false), 2200)
+      if (copyLinkTimerRef.current) {
+        window.clearTimeout(copyLinkTimerRef.current)
+      }
+      copyLinkTimerRef.current = window.setTimeout(() => {
+        setCopiedLink(false)
+        copyLinkTimerRef.current = null
+      }, 2200)
     } catch {
       showToast(
         'error',
@@ -274,6 +350,7 @@ export default function RoomDetailPage() {
       }
 
       if (response?.success) {
+        setForceWaitlistMode(false)
         if (response.data) {
           setDetail(response.data)
         }
@@ -282,6 +359,17 @@ export default function RoomDetailPage() {
           showToast('success', response.message)
         }
         return response
+      }
+
+      // Tự đồng bộ lại state phòng khi server trả mã lỗi trạng thái đã thay đổi (phòng vừa đầy / giữ chỗ 24h)
+      if (response?.data) {
+        setDetail(response.data)
+        setNowMs(Date.now())
+      }
+      if (response?.forceWaitlistMode) {
+        setForceWaitlistMode(true)
+      } else if (response?.code === 'GROUP_NOT_FULL') {
+        setForceWaitlistMode(false)
       }
 
       const message = response?.message || 'Thao tác chưa thể hoàn tất.'
@@ -332,6 +420,13 @@ export default function RoomDetailPage() {
         result.message ||
           'Mã mời phòng riêng tư không chính xác. Vui lòng kiểm tra lại.',
       )
+    } else if (
+      result?.forceWaitlistMode &&
+      isPrivate &&
+      cleanedCode &&
+      !waitlistInviteCode
+    ) {
+      setWaitlistInviteCode(cleanedCode)
     }
   }
 
@@ -545,6 +640,10 @@ export default function RoomDetailPage() {
         : room.status === ROOM_STATUS.LOCKED
           ? Lock
           : AlertCircle
+    const rejectionReason =
+      room.status === ROOM_STATUS.REJECTED
+        ? room.rejectionReason || location.state?.rejectionReason || ''
+        : ''
 
     return (
       <div className="flex w-full flex-col gap-5">
@@ -578,6 +677,12 @@ export default function RoomDetailPage() {
               {blockedStatusMeta.title}
             </p>
             <p className="mt-1">{blockedStatusMeta.description}</p>
+            {rejectionReason && (
+              <div className="mt-3 rounded-ulc-sm border border-ulc-danger/35 bg-ulc-danger-bg px-3 py-2 text-xs leading-[18px] text-ulc-danger dark:border-ulc-dark-danger/35 dark:bg-ulc-dark-danger-bg dark:text-ulc-dark-danger">
+                <span className="font-bold">Lý do từ chối:</span>{' '}
+                {rejectionReason}
+              </div>
+            )}
           </div>
 
           <Link to="/rooms" className="ulc-btn-primary py-2.5 text-xs">
@@ -590,7 +695,8 @@ export default function RoomDetailPage() {
   }
 
   const isPendingApproval = room.status === ROOM_STATUS.PENDING_APPROVAL
-  const isFullState = !isPendingApproval && room.isEffectivelyFull
+  const isFullState =
+    !isPendingApproval && (room.isEffectivelyFull || forceWaitlistMode)
   const isAtGroupLimit = Boolean(isAuthenticated && groupLimit?.isAtLimit)
 
   const userHoldRemainingMs = waitlistInfo.holdExpiresAt
@@ -934,6 +1040,7 @@ export default function RoomDetailPage() {
               currentUser={currentUser}
               isAuthenticated={isAuthenticated}
               isFullState={isFullState}
+              forceWaitlistMode={forceWaitlistMode}
               showJoinCard={showJoinCard}
               membership={membership}
               waitlistInfo={waitlistInfo}

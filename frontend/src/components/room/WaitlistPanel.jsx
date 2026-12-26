@@ -19,6 +19,7 @@ export default function WaitlistPanel({
   currentUser,
   isAuthenticated,
   isFullState,
+  forceWaitlistMode = false,
   showJoinCard,
   membership,
   waitlistInfo,
@@ -35,6 +36,7 @@ export default function WaitlistPanel({
   const isPrivate = room.privacy === ROOM_PRIVACY.PRIVATE
   const isAtLimit = Boolean(groupLimit?.isAtLimit)
   const maxSize = waitlistInfo.maxSize || MAX_WAITLIST_SIZE
+  const effectiveFullState = Boolean(isFullState || forceWaitlistMode)
 
   const isWaitlistJoinDisabled =
     Boolean(busyAction) ||
@@ -42,7 +44,7 @@ export default function WaitlistPanel({
     (isAuthenticated && isAtLimit) ||
     membership.isMember ||
     waitlistInfo.isUserInWaitlist ||
-    !isFullState
+    !effectiveFullState
 
   const waitlistDisableReason = membership.isMember
     ? 'Bạn đã là thành viên của phòng này.'
@@ -50,7 +52,9 @@ export default function WaitlistPanel({
       ? `Danh sách chờ đã đủ tối đa ${maxSize}/${maxSize} sinh viên (OPEN-02).`
       : isAuthenticated && isAtLimit
         ? `Bạn đã tham gia ${groupLimit.joinedCount}/${groupLimit.maxGroups || MAX_JOINED_GROUPS} nhóm (đạt giới hạn < 10 nhóm — BR-03 / AC-03).`
-        : ''
+        : !effectiveFullState
+          ? 'Phòng hiện vẫn còn chỗ trống, bạn có thể tham gia phòng trực tiếp.'
+          : ''
 
   const handleWaitlistSubmit = (event) => {
     event.preventDefault()
@@ -191,8 +195,15 @@ export default function WaitlistPanel({
       <div className="flex flex-col gap-2.5 border-t border-ulc-border bg-ulc-muted/40 px-5 py-3.5 dark:border-ulc-dark-border dark:bg-ulc-dark-muted/35">
         {!membership.isMember && !waitlistInfo.isUserInWaitlist && (
           <form onSubmit={handleWaitlistSubmit} className="flex flex-col gap-2.5">
+            {forceWaitlistMode && !waitlistInfo.isFull && (
+              <p className="rounded-ulc-sm border border-ulc-warning/35 bg-ulc-warning-bg px-3 py-2 text-xs font-medium leading-[17px] text-ulc-warning dark:border-ulc-dark-warning/35 dark:bg-ulc-dark-warning-bg dark:text-ulc-dark-warning">
+                Phòng vừa đủ sĩ số hoặc đang có suất giữ chỗ 24 giờ cho hàng
+                chờ. Bạn có thể đăng ký vào Danh sách chờ ngay bên dưới.
+              </p>
+            )}
+
             {/* Bắt buộc nhập inviteCode khi đăng ký Waitlist vào phòng Private đã đầy */}
-            {isAuthenticated && isPrivate && isFullState && (
+            {isAuthenticated && isPrivate && effectiveFullState && (
               <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor="waitlist-invite-code"

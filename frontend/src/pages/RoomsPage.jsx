@@ -371,10 +371,18 @@ export default function RoomsPage() {
             {pendingCreatedRooms.map((room) => {
               const isRejected = room.status === ROOM_STATUS.REJECTED
               const isPrivate = room.privacy === ROOM_PRIVACY.PRIVATE
+              const detailLinkState = isRejected
+                ? { rejectionReason: room.rejectionReason }
+                : undefined
               return (
                 <article
                   key={room.id}
-                  onClick={() => navigate(`/rooms/${room.id}`)}
+                  onClick={() =>
+                    navigate(
+                      `/rooms/${room.id}`,
+                      detailLinkState ? { state: detailLinkState } : undefined,
+                    )
+                  }
                   className="ulc-card flex cursor-pointer flex-col justify-between gap-3 p-[18px] transition-colors hover:border-ulc-primary dark:hover:border-ulc-dark-accent"
                 >
                   <div className="flex flex-col gap-2.5">
@@ -415,7 +423,14 @@ export default function RoomsPage() {
                     </div>
 
                     <h3 className="line-clamp-2 text-base font-bold leading-[22px] text-ulc-text dark:text-ulc-dark-text">
-                      {room.name}
+                      <Link
+                        to={`/rooms/${room.id}`}
+                        state={detailLinkState}
+                        onClick={(event) => event.stopPropagation()}
+                        className="hover:underline"
+                      >
+                        {room.name}
+                      </Link>
                     </h3>
 
                     {room.subject && (
