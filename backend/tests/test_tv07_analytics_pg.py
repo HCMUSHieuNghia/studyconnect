@@ -305,10 +305,10 @@ class TestAdminAnalyticsPostgresIntegration(unittest.TestCase):
                 log_mixed = conn.execute(
                     """
                     INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
-                    VALUES (%s, 'APPROVE_100%_GROUP', 'Study_Groups', %s, '{}'::jsonb)
+                    VALUES (%s, %s, 'Study_Groups', %s, '{}'::jsonb)
                     RETURNING log_id
                     """,
-                    (dept_admin_a, group_a),
+                    (dept_admin_a, "APPROVE_100%_GROUP", group_a),
                 ).fetchone()[0]
 
                 # 3. P1-1d: system_configs & CREATE_STAFF_USER chứa department_id=dept_a -> KHÔNG được lọt tới DepartmentAdmin A
