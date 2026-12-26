@@ -8,7 +8,7 @@ Quy tắc chính:
 """
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from pathlib import PurePath
 from typing import Any
 
 from psycopg_pool import ConnectionPool
@@ -22,7 +22,17 @@ from app.modules.documents import repository, storage
 logger = logging.getLogger(__name__)
 
 
-def _ensure_active_member(connection: Any, group_id: str, user_id: str) -> None:
+def ensure_can_access(connection: Any, group_id: str, user_id: str) -> None:
+    """Phòng tồn tại + đang hoạt động (Active/Full) + người gọi là thành viên Active."""
+    status = repository.get_group_status(connection, group_id)
+    if status is None:
+        raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+    if status not in repository.ACCESSIBLE_GROUP_STATUSES:
+        raise AppError(
+            403,
+            "GROUP_NOT_ACCESSIBLE",
+            "Phòng học hiện không ở trạng thái hoạt động để thực hiện thao tác này.",
+        )
     if not repository.is_active_member(connection, group_id, user_id):
         raise AppError(
             403,
@@ -31,8 +41,17 @@ def _ensure_active_member(connection: Any, group_id: str, user_id: str) -> None:
         )
 
 
-def _get_file_or_404(connection: Any, group_id: str, file_id: str) -> dict[str, Any]:
-    file = repository.get_file(connection, group_id, file_id)
+def check_access(pool: ConnectionPool, group_id: str, user_id: str) -> None:
+    """Dùng trước khi đọc file upload (controller) để chặn người ngoài sớm."""
+    with pool.connection() as connection:
+        ensure_can_access(connection, group_id, user_id)
+
+
+def _get_file_or_404(
+    connection: Any, group_id: str, file_id: str, viewer_id: str
+) -> dict[str, Any]:
+    hours = repository.get_delete_window_hours(connection)
+    file = repository.get_file(connection, group_id, file_id, viewer_id, hours)
     if file is None:
         raise AppError(404, "FILE_NOT_FOUND", "Không tìm thấy tài liệu.")
     return file
@@ -40,8 +59,9 @@ def _get_file_or_404(connection: Any, group_id: str, file_id: str) -> dict[str, 
 
 def list_group_files(pool: ConnectionPool, group_id: str, user_id: str) -> list[dict[str, Any]]:
     with pool.connection() as connection:
-        _ensure_active_member(connection, group_id, user_id)
-        return repository.list_files(connection, group_id)
+        ensure_can_access(connection, group_id, user_id)
+        hours = repository.get_delete_window_hours(connection)
+        return repository.list_files(connection, group_id, user_id, hours)
 
 
 def upload_group_file(
@@ -52,28 +72,46 @@ def upload_group_file(
 ) -> dict[str, Any]:
     # Kiểm tra quyền TRƯỚC khi tốn công upload lên Cloudinary
     with pool.connection() as connection:
-        _ensure_active_member(connection, group_id, user_id)
+        ensure_can_access(connection, group_id, user_id)
 
     storage_key = storage.upload_private_file(validated)
 
-    with pool.connection() as connection:
-        with connection.transaction():
-            # Kiểm tra lại trong transaction (có thể vừa rời nhóm trong lúc upload)
-            _ensure_active_member(connection, group_id, user_id)
-            file_id = repository.insert_file(
-                connection,
-                group_id,
-                user_id,
-                validated.original_name,
-                validated.mime_type,
-                validated.size,
-                storage_key,
-            )
-            # KHÔNG gọi record_system_signal_in_tx(file_uploaded) ở đây: số file được
-            # đếm từ group_files nên sẽ bị cộng đôi. Chỉ reset hoạt động + tính lại điểm.
-            contrib_repository.touch_group_last_activity(connection, group_id)
-            contrib_service.sync_member_contribution_in_tx(connection, group_id, user_id)
-            return _get_file_or_404(connection, group_id, file_id)
+    try:
+        with pool.connection() as connection:
+            with connection.transaction():
+                # Kiểm tra lại trong transaction (có thể vừa rời nhóm/phòng bị khóa lúc upload)
+                ensure_can_access(connection, group_id, user_id)
+                file_id = repository.insert_file(
+                    connection,
+                    group_id,
+                    user_id,
+                    validated.original_name,
+                    validated.mime_type,
+                    validated.size,
+                    storage_key,
+                )
+                repository.create_audit_log(
+                    connection,
+                    user_id,
+                    "FILE_UPLOADED",
+                    file_id,
+                    json.dumps(
+                        {
+                            "groupId": group_id,
+                            "fileName": validated.original_name,
+                            "size": validated.size,
+                        }
+                    ),
+                )
+                # KHÔNG gọi record_system_signal_in_tx(file_uploaded) ở đây: số file được
+                # đếm từ group_files nên sẽ bị cộng đôi. Chỉ reset hoạt động + tính lại điểm.
+                contrib_repository.touch_group_last_activity(connection, group_id)
+                contrib_service.sync_member_contribution_in_tx(connection, group_id, user_id)
+                return _get_file_or_404(connection, group_id, file_id, user_id)
+    except Exception:
+        # DB lỗi/rollback -> không để file mồ côi vĩnh viễn trên Cloudinary
+        storage.delete_private_file(storage_key)
+        raise
 
 
 def get_preview(
@@ -81,12 +119,12 @@ def get_preview(
 ) -> tuple[bytes, str, str]:
     """Trả (bytes, mime_type, file_name). Controller stream inline, không lộ URL."""
     with pool.connection() as connection:
-        _ensure_active_member(connection, group_id, user_id)
-        file = _get_file_or_404(connection, group_id, file_id)
-        storage_key = repository.get_storage_key(connection, file_id)
+        ensure_can_access(connection, group_id, user_id)
+        file = _get_file_or_404(connection, group_id, file_id, user_id)
+        storage_key = repository.get_storage_key(connection, group_id, file_id)
     if storage_key is None:
         raise AppError(404, "FILE_NOT_FOUND", "Không tìm thấy tài liệu.")
-    content = storage.fetch_private_file(storage_key)
+    content = storage.fetch_private_file(storage_key, PurePath(file["fileName"]).suffix)
     return content, file["mimeType"], file["fileName"]
 
 
@@ -95,23 +133,21 @@ def delete_group_file(
 ) -> None:
     with pool.connection() as connection:
         with connection.transaction():
-            _ensure_active_member(connection, group_id, user_id)
-            file = _get_file_or_404(connection, group_id, file_id)
-            if file["ownerId"] != user_id:
+            ensure_can_access(connection, group_id, user_id)
+            hours = repository.get_delete_window_hours(connection)
+            # Bước đầu tiên: khóa dòng file (FOR UPDATE) rồi mới kiểm tra mọi điều kiện
+            locked = repository.lock_file_for_delete(connection, group_id, file_id, hours)
+            if locked is None:
+                raise AppError(404, "FILE_NOT_FOUND", "Không tìm thấy tài liệu.")
+            if locked["ownerId"] != user_id:
                 raise AppError(
-                    403, "FILE_FORBIDDEN", "Chỉ người tải lên mới được xóa tài liệu này."
+                    403, "NOT_FILE_OWNER", "Chỉ người tải lên mới được xóa tài liệu này."
                 )
-            # Khóa dòng file để tránh vừa xóa vừa được duyệt tải (race)
-            connection.execute(
-                "SELECT 1 FROM group_files WHERE file_id = %s::uuid FOR UPDATE", (file_id,)
-            )
-            created_at = datetime.fromisoformat(file["createdAt"])
-            window = timedelta(hours=repository.FILE_DELETE_WINDOW_HOURS)
-            if datetime.now(timezone.utc) - created_at > window:
+            if not locked["withinWindow"]:
                 raise AppError(
                     403,
                     "FILE_DELETE_WINDOW_EXPIRED",
-                    "Đã quá 24 giờ kể từ lúc tải lên, không thể xóa tài liệu.",
+                    f"Đã quá {hours} giờ kể từ lúc tải lên, không thể xóa tài liệu.",
                 )
             if repository.has_approved_download(connection, file_id):
                 raise AppError(
@@ -120,11 +156,12 @@ def delete_group_file(
                     "Tài liệu đã được duyệt cho người khác tải, không thể xóa.",
                 )
             repository.soft_delete_file(connection, file_id)
+            repository.expire_pending_requests(connection, file_id)
             repository.create_audit_log(
                 connection,
                 user_id,
                 "FILE_SOFT_DELETED",
                 file_id,
-                json.dumps({"groupId": group_id, "fileName": file["fileName"]}),
+                json.dumps({"groupId": group_id, "fileName": locked["fileName"]}),
             )
             contrib_service.sync_member_contribution_in_tx(connection, group_id, user_id)

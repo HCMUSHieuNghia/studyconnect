@@ -4,11 +4,12 @@ Lưu trữ tài liệu nhóm ở chế độ PRIVATE trên Cloudinary (type="aut
 
 - File upload lên KHÔNG có URL công khai; chỉ truy cập được khi có chữ ký của server.
 - DB chỉ lưu `storage_key` dạng "<resource_type>:<public_id>", không lưu/không trả URL.
-- Xem trước: backend tự tải bytes bằng URL ký ngắn hạn rồi stream cho client,
-  nên trình duyệt không bao giờ thấy URL Cloudinary.
+- Xem trước: backend tự tải bytes bằng URL tải có chữ ký + hết hạn sau
+  SIGNED_URL_TTL_SECONDS rồi stream cho client, nên trình duyệt không thấy URL Cloudinary.
 """
 import io
 import logging
+import time
 import urllib.request
 
 import cloudinary.uploader
@@ -75,16 +76,37 @@ def upload_private_file(validated: ValidatedUploadFile) -> str:
     return f"{resource_type}:{returned_id}"
 
 
-def fetch_private_file(storage_key: str) -> bytes:
-    """Tải bytes file riêng tư ở phía server (URL ký chỉ sống SIGNED_URL_TTL giây)."""
+def delete_private_file(storage_key: str) -> None:
+    """Dọn file trên Cloudinary (best-effort): dùng khi DB lỗi sau khi đã upload."""
+    try:
+        _require_configured()
+        resource_type, public_id = _split_key(storage_key)
+        cloudinary.uploader.destroy(
+            public_id,
+            resource_type=resource_type,
+            type="authenticated",
+            invalidate=True,
+            timeout=UPLOAD_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        logger.exception("Không dọn được file mồ côi trên Cloudinary: %s", storage_key)
+
+
+def fetch_private_file(storage_key: str, file_extension: str) -> bytes:
+    """
+    Tải bytes file riêng tư ở phía server. URL tải có chữ ký và tự hết hạn sau
+    SIGNED_URL_TTL_SECONDS giây (expires_at) và không bao giờ trả ra ngoài.
+    `file_extension` dạng ".png" (cần cho image vì public_id không có đuôi).
+    """
     _require_configured()
     resource_type, public_id = _split_key(storage_key)
-    url, _ = cloudinary.utils.cloudinary_url(
+    fmt = file_extension.lstrip(".").lower() if resource_type == "image" else None
+    url = cloudinary.utils.private_download_url(
         public_id,
+        fmt,
         resource_type=resource_type,
         type="authenticated",
-        sign_url=True,
-        secure=True,
+        expires_at=int(time.time()) + SIGNED_URL_TTL_SECONDS,
     )
     try:
         with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as resp:  # noqa: S310

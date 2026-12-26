@@ -2,12 +2,13 @@ from dataclasses import dataclass
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, File, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from psycopg_pool import ConnectionPool
 
 from app.config.db import get_db_pool
 from app.middlewares.rbac import CurrentUser, get_current_user
-from app.middlewares.upload_security import ValidatedUploadFile, validate_uploaded_file
+from app.middlewares.upload_security import validate_uploaded_file
 from app.modules.documents import service
 
 router = APIRouter(tags=["Group Documents"])
@@ -26,6 +27,11 @@ def get_ctx(
     return Ctx(actor=actor, pool=pool)
 
 
+def _ascii_fallback(file_name: str) -> str:
+    cleaned = "".join(c if c.isascii() and c not in '"\\;\r\n' else "_" for c in file_name)
+    return cleaned or "file"
+
+
 @router.get("/{group_id}/files", status_code=status.HTTP_200_OK)
 def list_files(group_id: UUID, ctx: Ctx = Depends(get_ctx)) -> dict[str, object]:
     data = service.list_group_files(ctx.pool, str(group_id), ctx.actor.user_id)
@@ -33,12 +39,17 @@ def list_files(group_id: UUID, ctx: Ctx = Depends(get_ctx)) -> dict[str, object]
 
 
 @router.post("/{group_id}/files", status_code=status.HTTP_201_CREATED)
-def upload_file(
+async def upload_file(
     group_id: UUID,
-    validated: ValidatedUploadFile = Depends(validate_uploaded_file),
     ctx: Ctx = Depends(get_ctx),
+    file: UploadFile = File(..., description="Tài liệu cần tải lên (tối đa 5MB)"),
 ) -> dict[str, object]:
-    data = service.upload_group_file(ctx.pool, str(group_id), ctx.actor.user_id, validated)
+    # Xác thực (get_ctx) + kiểm tra thành viên/trạng thái phòng TRƯỚC khi đọc/giải nén file.
+    await run_in_threadpool(service.check_access, ctx.pool, str(group_id), ctx.actor.user_id)
+    validated = await validate_uploaded_file(file)
+    data = await run_in_threadpool(
+        service.upload_group_file, ctx.pool, str(group_id), ctx.actor.user_id, validated
+    )
     return {"success": True, "message": "Tải tài liệu lên thành công.", "data": data}
 
 
@@ -51,9 +62,13 @@ def preview_file(group_id: UUID, file_id: UUID, ctx: Ctx = Depends(get_ctx)) -> 
         content=content,
         media_type=mime_type,
         headers={
-            "Content-Disposition": f"inline; filename*=UTF-8''{quote(file_name)}",
+            "Content-Disposition": (
+                f'inline; filename="{_ascii_fallback(file_name)}"; '
+                f"filename*=UTF-8''{quote(file_name)}"
+            ),
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
         },
     )
 
