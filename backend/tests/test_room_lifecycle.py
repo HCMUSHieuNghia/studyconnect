@@ -12,6 +12,7 @@ from app.config.db import check_database_connection, create_pool
 from app.config.env import settings
 from app.middlewares.error_handler import register_error_handlers
 from app.modules.room_lifecycle import controller, repository, service
+from app.modules.room_lifecycle.cron import run_lifecycle_cron_once
 from app.modules.room_lifecycle.admin_controller import router as admin_lifecycle_router
 from app.modules.room_lifecycle.controller import router as lifecycle_router
 from tests.conftest import SeedData, _cleanup_seed_data, _insert_seed_data, make_hs256_jwt
@@ -414,3 +415,81 @@ def test_restore_is_school_admin_only_and_requires_reason(
     for bad in ({}, {"reason": "   "}, {"reason": "x" * 501}):
         assert _restore(client, g, seed.school_admin_id, bad).status_code == 400
     assert _group(pool, g)[0] == "Archived"
+
+
+def test_full_room_is_warned_and_archived(life_env: tuple[TestClient, SeedData]) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_active_id
+    with pool.connection() as conn:
+        conn.execute("UPDATE study_groups SET status = 'Full' WHERE group_id = %s::uuid", (g,))
+    _set_times(pool, g, inactive_days=15, warned_days_ago=None)
+    with pool.connection() as conn:
+        assert g in repository.list_warning_candidate_ids(conn, WARN_DAYS)
+    assert service._warn_one_group(pool, g, WARN_DAYS, GRACE_DAYS) is True
+    assert _group(pool, g)[0] == "Full"
+
+    _set_times(pool, g, inactive_days=22, warned_days_ago=8)
+    assert service._archive_one_group(pool, g, WARN_DAYS, GRACE_DAYS) is True
+    assert _group(pool, g)[0] == "Archived"
+
+
+def test_inter_department_room_only_notifies_school_admin(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_null_pending_id  # phòng liên khoa: department_id IS NULL
+    with pool.connection() as conn:
+        conn.execute("UPDATE study_groups SET status = 'Active' WHERE group_id = %s::uuid", (g,))
+    _set_times(pool, g, inactive_days=22, warned_days_ago=8)
+
+    assert service._archive_one_group(pool, g, WARN_DAYS, GRACE_DAYS) is True
+    assert _notified(pool, seed.school_admin_id) == 1
+    for uid in (seed.dept_admin_a_id, seed.dept_admin_ab_id, seed.dept_admin_null_id):
+        assert _notified(pool, uid) == 0
+
+
+def test_advisory_lock_makes_second_worker_skip(life_env: tuple[TestClient, SeedData]) -> None:
+    client, _seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    # Worker khác đang giữ khóa -> lượt này bỏ qua, không quét DB
+    with pool.connection() as holder:
+        assert repository.try_acquire_lifecycle_cron_lock(holder) is True
+        holder.commit()
+        try:
+            summary = run_lifecycle_cron_once(pool)
+        finally:
+            repository.release_lifecycle_cron_lock(holder)
+            holder.commit()
+    assert summary == {
+        "warnedGroupsCount": 0,
+        "archivedGroupsCount": 0,
+        "failedGroupCount": 0,
+        "skippedLock": 1,
+    }
+
+
+def test_get_int_config_falls_back_on_invalid_value(
+    life_env: tuple[TestClient, SeedData], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+
+    class _Row:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def fetchone(self) -> tuple[str]:
+            return (self.value,)
+
+    class _Conn:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def execute(self, *_a: object) -> _Row:
+            return _Row(self.value)
+
+    for raw, expected in (("21", 21), (" 7 ", 7), ("abc", 9), ("0", 9), ("-3", 9), ("²", 9), ("", 9)):
+        assert repository.get_int_config(_Conn(raw), "k", 9) == expected, raw
+    assert pool is not None

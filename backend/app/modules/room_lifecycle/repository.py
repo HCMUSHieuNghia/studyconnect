@@ -32,9 +32,12 @@ def get_int_config(connection: Connection[Any], config_key: str, default_value: 
         "SELECT config_value FROM system_configs WHERE config_key = %s",
         (config_key,),
     ).fetchone()
-    if row is None or not str(row[0]).strip().isdigit():
+    if row is None:
         return default_value
-    parsed = int(str(row[0]).strip())
+    try:
+        parsed = int(str(row[0]).strip())
+    except ValueError:
+        return default_value
     return parsed if parsed >= 1 else default_value
 
 

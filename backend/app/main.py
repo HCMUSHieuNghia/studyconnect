@@ -58,7 +58,7 @@ def _start_lifecycle_cron(
     )
     return stop_event, task
 
-async def _stop_waitlist_cron(
+async def _stop_cron_task(
     cron_handle: tuple[asyncio.Event, asyncio.Task[None]] | None,
 ) -> None:
     if cron_handle is None:
@@ -106,11 +106,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         try:
-            await _stop_waitlist_cron(cron_handle)
-            await _stop_waitlist_cron(lifecycle_handle)
+            await _stop_cron_task(cron_handle)
         finally:
-            if pool is not None:
-                pool.close()
+            try:
+                await _stop_cron_task(lifecycle_handle)
+            finally:
+                if pool is not None:
+                    pool.close()
 
 
 fastapi_app = FastAPI(title="StudyConnect API", lifespan=lifespan)
