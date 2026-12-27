@@ -93,4 +93,4 @@ Tác vụ nền tự động quản lý vòng đời phòng học không hoạt 
 - Các ngưỡng đọc từ bảng `system_configs`; mỗi phòng xử lý trong một transaction riêng, dùng advisory lock để nhiều worker không chạy trùng.
 - Cấu hình `.env`: `ROOM_LIFECYCLE_CRON_ENABLED` (mặc định `true`), `ROOM_LIFECYCLE_CRON_INTERVAL_SECONDS` (mặc định `3600`).
 - Kích hoạt thủ công (chỉ `SchoolAdmin`): `POST /api/internal/cron/check-inactive-groups` → `{ warnedGroupsCount, archivedGroupsCount, failedGroupCount }`. Lưu ý: endpoint quét toàn bộ phòng của DB đang dùng, không gọi trên DB dùng chung khi demo.
-- Khôi phục phòng `Archived` do API `POST /api/admin/study-groups/{id}/restore` (T-33/T-34, TV-09).
+- Khôi phục phòng `Archived` qua `POST /api/admin/study-groups/{id}/restore` (chỉ `SchoolAdmin`, trong 90 ngày) nằm ngoài phạm vi T-35.
