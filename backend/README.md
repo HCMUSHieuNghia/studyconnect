@@ -84,3 +84,13 @@ Run from `backend/` (chỉ dùng cho môi trường dev/demo cục bộ; nếu c
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.seed_demo_accounts --password "<DemoPassword>"
 ```
+## Room Lifecycle Cron (T-35, TV-05)
+
+Tác vụ nền tự động quản lý vòng đời phòng học không hoạt động (`BR-12`, `OPEN-11`):
+
+- Phòng `Active`/`Full` không có tương tác hợp lệ ≥ `inactivity_warning_days` (14 ngày): đặt `inactivity_warned_at` và gửi thông báo cho toàn bộ thành viên đang hoạt động.
+- Phòng đã cảnh báo ≥ `inactivity_archive_grace_days` (7 ngày) và `last_activity_at` cách hiện tại ≥ 21 ngày: chuyển sang `Archived`, đặt `archived_at`, ghi `audit_logs` (`AUTO_ARCHIVE_INACTIVE_GROUP`), thông báo SchoolAdmin + DepartmentAdmin đúng khoa và thành viên.
+- Các ngưỡng đọc từ bảng `system_configs`; mỗi phòng xử lý trong một transaction riêng, dùng advisory lock để nhiều worker không chạy trùng.
+- Cấu hình `.env`: `ROOM_LIFECYCLE_CRON_ENABLED` (mặc định `true`), `ROOM_LIFECYCLE_CRON_INTERVAL_SECONDS` (mặc định `3600`).
+- Kích hoạt thủ công (chỉ `SchoolAdmin`): `POST /api/internal/cron/check-inactive-groups` → `{ warnedGroupsCount, archivedGroupsCount, failedGroupCount }`. Lưu ý: endpoint quét toàn bộ phòng của DB đang dùng, không gọi trên DB dùng chung khi demo.
+- Khôi phục phòng `Archived` do API `POST /api/admin/study-groups/{id}/restore` (T-33/T-34, TV-09).
