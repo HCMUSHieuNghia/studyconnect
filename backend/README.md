@@ -93,4 +93,5 @@ Tác vụ nền tự động quản lý vòng đời phòng học không hoạt 
 - Các ngưỡng đọc từ bảng `system_configs`; mỗi phòng xử lý trong một transaction riêng, dùng advisory lock để nhiều worker không chạy trùng.
 - Cấu hình `.env`: `ROOM_LIFECYCLE_CRON_ENABLED` (mặc định `true`), `ROOM_LIFECYCLE_CRON_INTERVAL_SECONDS` (mặc định `3600`).
 - Kích hoạt thủ công (chỉ `SchoolAdmin`): `POST /api/internal/cron/check-inactive-groups` → `{ warnedGroupsCount, archivedGroupsCount, failedGroupCount }`. Lưu ý: endpoint quét toàn bộ phòng của DB đang dùng, không gọi trên DB dùng chung khi demo.
-- Khôi phục phòng `Archived` qua `POST /api/admin/study-groups/{id}/restore` (chỉ `SchoolAdmin`, trong 90 ngày) nằm ngoài phạm vi T-35.
+- Khôi phục phòng `Archived` (`OPEN-12`, `AC-09`): `POST /api/admin/study-groups/{group_id}/restore` (chỉ `SchoolAdmin`, body `{ "reason": "..." }` bắt buộc). Chỉ khôi phục được phòng đang `Archived` và còn trong `archived_retention_days` (90 ngày): về `Active` (hoặc `Full` nếu đủ sĩ số), xóa `archived_at`/`inactivity_warned_at`, đặt lại `last_activity_at`, ghi `audit_logs` (`RESTORE_GROUP`) và thông báo thành viên. Lỗi: `404 GROUP_NOT_FOUND`, `409 GROUP_NOT_ARCHIVED`, `409 RESTORE_WINDOW_EXPIRED`.
+- Khi phòng tự động `Archived`, các yêu cầu tham gia `Pending`/`Waitlisted` bị hủy và phiên họp mô phỏng `In Progress` được kết thúc.

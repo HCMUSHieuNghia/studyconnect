@@ -29,6 +29,7 @@ from app.modules.study_groups.routes import router as study_groups_router
 from app.modules.waitlist.controller import router as internal_cron_router
 from app.modules.documents.routes import router as documents_router
 from app.modules.waitlist.cron import run_waitlist_cron_loop
+from app.modules.room_lifecycle.admin_controller import router as room_lifecycle_admin_router
 from app.modules.room_lifecycle.controller import router as room_lifecycle_router
 from app.modules.room_lifecycle.cron import run_lifecycle_cron_loop
 
@@ -131,6 +132,7 @@ fastapi_app.include_router(admin_users_router, prefix="/api/admin/users")
 fastapi_app.include_router(admin_analytics_router, prefix="/api/admin")
 fastapi_app.include_router(internal_cron_router, prefix="/api/internal/cron")
 fastapi_app.include_router(room_lifecycle_router, prefix="/api/internal/cron")
+fastapi_app.include_router(room_lifecycle_admin_router, prefix="/api/admin/study-groups")
 fastapi_app.include_router(notifications_router, prefix="/api/notifications")
 fastapi_app.include_router(reports_router, prefix="/api/reports")
 fastapi_app.include_router(moderation_router, prefix="/api/moderation/reports")

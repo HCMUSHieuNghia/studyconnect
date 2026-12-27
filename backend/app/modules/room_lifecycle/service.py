@@ -3,12 +3,15 @@ from collections.abc import Callable
 
 from psycopg_pool import ConnectionPool
 
+from app.exceptions import AppError
 from app.modules.room_lifecycle import repository
 
 logger = logging.getLogger(__name__)
 
 WARN_ACTION = "INACTIVITY_WARNING_SENT"
 ARCHIVE_ACTION = "AUTO_ARCHIVE_INACTIVE_GROUP"
+ADMIN_LIFECYCLE_LINK = "/admin/rooms/lifecycle"
+RESTORE_ACTION = "RESTORE_GROUP"
 
 def _room_link(group_id: str) -> str:
     return f"/rooms/{group_id}"
@@ -48,15 +51,20 @@ def _archive_one_group(
         )
         if group is None:
             return False
+        cancelled_requests = repository.cancel_open_join_requests(conn, group_id)
+        ended_meetings = repository.end_in_progress_meetings(conn, group_id)
         admin_ids = repository.list_responsible_admin_ids(conn, group["departmentId"])
-        member_ids = repository.list_active_member_ids(conn, group_id)
+        # Admin đã nhận thông báo riêng, không gửi trùng thêm thông báo cho thành viên
+        member_ids = [
+            m for m in repository.list_active_member_ids(conn, group_id) if m not in admin_ids
+        ]
         repository.insert_notifications(
             conn,
             admin_ids,
             "Phòng học đã tự động lưu trữ",
             f'Phòng "{group["name"]}" đã chuyển sang Archived do không hoạt động '
             f"{warning_days + grace_days} ngày. Có thể khôi phục trong thời hạn lưu trữ.",
-            f"/admin/groups/{group_id}",
+            ADMIN_LIFECYCLE_LINK,
         )
         repository.insert_notifications(
             conn,
@@ -70,7 +78,12 @@ def _archive_one_group(
             conn,
             ARCHIVE_ACTION,
             group_id,
-            {"inactiveDays": warning_days + grace_days, "notifiedAdmins": len(admin_ids)},
+            {
+                "inactiveDays": warning_days + grace_days,
+                "notifiedAdmins": len(admin_ids),
+                "cancelledJoinRequests": cancelled_requests,
+                "endedMeetings": ended_meetings,
+            },
         )
         return True
 
@@ -105,3 +118,43 @@ def process_inactive_groups(
                 summary["failedGroupCount"] += 1
                 logger.exception("Room lifecycle cron lỗi ở nhóm %s", group_id)
     return summary
+
+
+def restore_archived_group(
+    pool: ConnectionPool, actor_id: str, group_id: str, reason: str
+) -> dict[str, str]:
+    """[OPEN-12] [AC-09] SchoolAdmin khôi phục phòng Archived trong thời hạn lưu trữ."""
+    with pool.connection() as conn:
+        retention_days = repository.get_int_config(
+            conn, "archived_retention_days", repository.DEFAULT_RETENTION_DAYS
+        )
+        group = repository.lock_group_for_restore(conn, group_id, retention_days)
+        if group is None:
+            raise AppError(404, "GROUP_NOT_FOUND", "Không tìm thấy phòng học.")
+        if group["status"] != "Archived":
+            raise AppError(409, "GROUP_NOT_ARCHIVED", "Chỉ khôi phục được phòng đang Archived.")
+        if not group["withinRetention"]:
+            raise AppError(
+                409,
+                "RESTORE_WINDOW_EXPIRED",
+                f"Phòng đã quá thời hạn lưu trữ {retention_days} ngày, không thể khôi phục.",
+            )
+        members = repository.count_active_members(conn, group_id)
+        new_status = "Full" if members >= group["maxMembers"] else "Active"
+        restored_at = repository.restore_group_status(conn, group_id, new_status)
+        repository.create_admin_audit_log(
+            conn,
+            actor_id,
+            RESTORE_ACTION,
+            group_id,
+            reason,
+            {"previousStatus": "Archived", "newStatus": new_status, "activeMembers": members},
+        )
+        repository.insert_notifications(
+            conn,
+            repository.list_active_member_ids(conn, group_id),
+            "Phòng học đã được khôi phục",
+            f'Phòng "{group["name"]}" đã được Admin trường khôi phục. Lý do: {reason}',
+            _room_link(group_id),
+        )
+        return {"groupId": group_id, "status": new_status, "restoredAt": restored_at.isoformat()}

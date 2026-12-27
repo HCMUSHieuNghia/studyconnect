@@ -6,6 +6,7 @@ from psycopg import Connection
 ROOM_LIFECYCLE_CRON_LOCK_KEY = "studyconnect_room_lifecycle_cron_v1"
 DEFAULT_WARNING_DAYS = 14
 DEFAULT_ARCHIVE_GRACE_DAYS = 7
+DEFAULT_RETENTION_DAYS = 90
 ACTIVE_ROOM_STATUSES = ("Active", "Full")
 
 
@@ -110,6 +111,36 @@ def archive_group_if_still_inactive(
     return _group_row(row)
 
 
+def cancel_open_join_requests(connection: Connection[Any], group_id: str) -> int:
+    """Hủy yêu cầu tham gia đang Pending/Waitlisted của phòng vừa Archived."""
+    cur = connection.execute(
+        """
+        UPDATE join_requests
+        SET status = 'Cancelled'::join_request_status,
+            waitlist_position = NULL,
+            offer_expires_at = NULL,
+            updated_at = NOW()
+        WHERE group_id = %s::uuid
+          AND status IN ('Pending'::join_request_status, 'Waitlisted'::join_request_status)
+        """,
+        (group_id,),
+    )
+    return cur.rowcount
+
+
+def end_in_progress_meetings(connection: Connection[Any], group_id: str) -> int:
+    """Kết thúc phiên họp mô phỏng đang In Progress của phòng vừa Archived."""
+    cur = connection.execute(
+        """
+        UPDATE simulated_meetings
+        SET status = 'Ended'::meeting_status, ended_at = NOW()
+        WHERE group_id = %s::uuid AND status = 'In Progress'::meeting_status
+        """,
+        (group_id,),
+    )
+    return cur.rowcount
+
+
 def list_active_member_ids(connection: Connection[Any], group_id: str) -> list[str]:
     rows = connection.execute(
         """
@@ -177,3 +208,74 @@ def _group_row(row: Any) -> dict[str, Any] | None:
     if row is None:
         return None
     return {"groupId": str(row[0]), "name": str(row[1]), "departmentId": row[2]}
+
+
+def lock_group_for_restore(
+    connection: Connection[Any], group_id: str, retention_days: int
+) -> dict[str, Any] | None:
+    """Khóa dòng phòng; withinRetention tính theo giờ DB (OPEN-12)."""
+    row = connection.execute(
+        """
+        SELECT group_id::text, name, status::text, max_members,
+               (archived_at IS NULL
+                OR archived_at >= NOW() - make_interval(days => %s)) AS within_retention
+        FROM study_groups
+        WHERE group_id = %s::uuid
+        FOR UPDATE
+        """,
+        (retention_days, group_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "groupId": str(row[0]),
+        "name": str(row[1]),
+        "status": str(row[2]),
+        "maxMembers": int(row[3]),
+        "withinRetention": bool(row[4]),
+    }
+
+
+def count_active_members(connection: Connection[Any], group_id: str) -> int:
+    row = connection.execute(
+        "SELECT COUNT(*) FROM group_memberships WHERE group_id = %s::uuid AND is_active = TRUE",
+        (group_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def restore_group_status(
+    connection: Connection[Any], group_id: str, new_status: str
+) -> Any:
+    """Đưa phòng về Active/Full và đặt lại mốc hoạt động (OPEN-11, OPEN-12)."""
+    row = connection.execute(
+        """
+        UPDATE study_groups
+        SET status = %s::group_status,
+            archived_at = NULL,
+            inactivity_warned_at = NULL,
+            last_activity_at = NOW(),
+            updated_at = NOW()
+        WHERE group_id = %s::uuid
+        RETURNING last_activity_at
+        """,
+        (new_status, group_id),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def create_admin_audit_log(
+    connection: Connection[Any],
+    actor_id: str,
+    action: str,
+    group_id: str,
+    reason: str,
+    metadata: dict[str, Any],
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, reason, metadata)
+        VALUES (%s::uuid, %s, 'study_group', %s::uuid, %s, %s::jsonb)
+        """,
+        (actor_id, action, group_id, reason, json.dumps(metadata)),
+    )

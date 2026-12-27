@@ -12,6 +12,7 @@ from app.config.db import check_database_connection, create_pool
 from app.config.env import settings
 from app.middlewares.error_handler import register_error_handlers
 from app.modules.room_lifecycle import controller, repository, service
+from app.modules.room_lifecycle.admin_controller import router as admin_lifecycle_router
 from app.modules.room_lifecycle.controller import router as lifecycle_router
 from tests.conftest import SeedData, _cleanup_seed_data, _insert_seed_data, make_hs256_jwt
 
@@ -34,6 +35,7 @@ def _build_app() -> FastAPI:
     app = FastAPI(title="Room Lifecycle Test", lifespan=_lifespan)
     register_error_handlers(app)
     app.include_router(lifecycle_router, prefix="/api/internal/cron")
+    app.include_router(admin_lifecycle_router, prefix="/api/admin/study-groups")
     return app
 
 
@@ -251,3 +253,164 @@ def test_internal_endpoint_requires_school_admin(
     )
     skipped = client.post(url, headers=_auth(seed.school_admin_id)).json()
     assert skipped["data"]["skippedLock"] == 1
+
+
+def test_archive_cancels_open_requests_ends_meetings_and_links_admin_page(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_active_id
+    _set_times(pool, g, inactive_days=22, warned_days_ago=8)
+    with pool.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO join_requests (group_id, user_id, status, waitlist_position)
+            VALUES (%s::uuid, %s::uuid, 'Pending', NULL),
+                   (%s::uuid, %s::uuid, 'Waitlisted', 1),
+                   (%s::uuid, %s::uuid, 'Approved', NULL)
+            """,
+            (g, seed.student_id, g, seed.pending_user_id, g, seed.suspended_user_id),
+        )
+        conn.execute(
+            "INSERT INTO simulated_meetings (group_id, title, created_by, status) "
+            "VALUES (%s::uuid, 'Hop on thi', %s::uuid, 'In Progress')",
+            (g, seed.leader_id),
+        )
+
+    assert service._archive_one_group(pool, g, WARN_DAYS, GRACE_DAYS) is True
+
+    with pool.connection() as conn:
+        statuses = dict(
+            conn.execute(
+                "SELECT user_id::text, status::text FROM join_requests WHERE group_id=%s::uuid",
+                (g,),
+            ).fetchall()
+        )
+        waitlist_pos = conn.execute(
+            "SELECT waitlist_position FROM join_requests "
+            "WHERE group_id=%s::uuid AND user_id=%s::uuid",
+            (g, seed.pending_user_id),
+        ).fetchone()[0]
+        meeting = conn.execute(
+            "SELECT status::text, ended_at FROM simulated_meetings WHERE group_id=%s::uuid", (g,)
+        ).fetchone()
+        link = conn.execute(
+            "SELECT link_url FROM notifications WHERE user_id=%s::uuid", (seed.school_admin_id,)
+        ).fetchone()[0]
+    assert statuses[seed.student_id] == "Cancelled"
+    assert statuses[seed.pending_user_id] == "Cancelled" and waitlist_pos is None
+    assert statuses[seed.suspended_user_id] == "Approved"  # yêu cầu đã duyệt giữ nguyên
+    assert meeting[0] == "Ended" and meeting[1] is not None
+    assert link == "/admin/rooms/lifecycle"
+
+
+def _restore(client: TestClient, group_id: str, user_id: str, body: dict | None = None):
+    return client.post(
+        f"/api/admin/study-groups/{group_id}/restore",
+        headers=_auth(user_id),
+        json={"reason": "Chap thuan khieu nai"} if body is None else body,
+    )
+
+
+def _set_archived_ago(pool: ConnectionPool, group_id: str, days: int) -> None:
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE study_groups SET archived_at = NOW() - make_interval(days => %s), "
+            "inactivity_warned_at = NOW() - make_interval(days => %s), "
+            "last_activity_at = NOW() - make_interval(days => 40) WHERE group_id = %s::uuid",
+            (days, days + 7, group_id),
+        )
+
+
+def test_restore_archived_group_resets_lifecycle_fields(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_archived_id
+    _set_archived_ago(pool, g, 10)
+
+    res = _restore(client, g, seed.school_admin_id)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["groupId"] == g and data["status"] == "Active" and data["restoredAt"]
+
+    status_, warned_at, archived_at = _group(pool, g)
+    assert status_ == "Active" and warned_at is None and archived_at is None
+    with pool.connection() as conn:
+        fresh = conn.execute(
+            "SELECT last_activity_at > NOW() - interval '1 minute' FROM study_groups "
+            "WHERE group_id=%s::uuid",
+            (g,),
+        ).fetchone()[0]
+        audit = conn.execute(
+            "SELECT actor_id::text, reason FROM audit_logs "
+            "WHERE action='RESTORE_GROUP' AND entity_id=%s::uuid",
+            (g,),
+        ).fetchall()
+    assert fresh is True
+    assert audit == [(seed.school_admin_id, "Chap thuan khieu nai")]
+    assert _notified(pool, seed.leader_id) == 1
+
+    # Khôi phục lần hai: phòng không còn Archived
+    again = _restore(client, g, seed.school_admin_id)
+    assert again.status_code == 409 and again.json()["errorCode"] == "GROUP_NOT_ARCHIVED"
+
+
+def test_restore_returns_full_when_group_is_at_capacity(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_archived_id
+    _set_archived_ago(pool, g, 5)
+    with pool.connection() as conn:
+        conn.execute("UPDATE study_groups SET max_members = 5 WHERE group_id = %s::uuid", (g,))
+        for uid in (seed.vice_leader_id, seed.member_id, seed.student_id, seed.suspended_user_id):
+            conn.execute(
+                "INSERT INTO group_memberships (group_id, user_id, group_role, is_active) "
+                "VALUES (%s::uuid, %s::uuid, 'Member', TRUE)",
+                (g, uid),
+            )
+    res = _restore(client, g, seed.school_admin_id)
+    assert res.status_code == 200 and res.json()["data"]["status"] == "Full"
+    assert _group(pool, g)[0] == "Full"
+
+
+def test_restore_rejects_expired_retention_and_non_archived(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+
+    _set_archived_ago(pool, seed.group_archived_id, 91)
+    expired = _restore(client, seed.group_archived_id, seed.school_admin_id)
+    assert expired.status_code == 409 and expired.json()["errorCode"] == "RESTORE_WINDOW_EXPIRED"
+    assert _group(pool, seed.group_archived_id)[0] == "Archived"
+
+    active = _restore(client, seed.group_active_id, seed.school_admin_id)
+    assert active.status_code == 409 and active.json()["errorCode"] == "GROUP_NOT_ARCHIVED"
+    locked = _restore(client, seed.group_locked_id, seed.school_admin_id)
+    assert locked.status_code == 409 and locked.json()["errorCode"] == "GROUP_NOT_ARCHIVED"
+
+    missing = _restore(client, "00000000-0000-4000-8000-000000000000", seed.school_admin_id)
+    assert missing.status_code == 404 and missing.json()["errorCode"] == "GROUP_NOT_FOUND"
+
+
+def test_restore_is_school_admin_only_and_requires_reason(
+    life_env: tuple[TestClient, SeedData],
+) -> None:
+    client, seed = life_env
+    pool: ConnectionPool = client.app.state.db_pool
+    g = seed.group_archived_id
+    _set_archived_ago(pool, g, 5)
+
+    url = f"/api/admin/study-groups/{g}/restore"
+    assert client.post(url, json={"reason": "x"}).status_code == 401
+    for uid in (seed.dept_admin_a_id, seed.moderator_id, seed.student_id, seed.leader_id):
+        denied = _restore(client, g, uid)
+        assert denied.status_code == 403 and denied.json()["errorCode"] == "FORBIDDEN"
+    for bad in ({}, {"reason": "   "}, {"reason": "x" * 501}):
+        assert _restore(client, g, seed.school_admin_id, bad).status_code == 400
+    assert _group(pool, g)[0] == "Archived"
